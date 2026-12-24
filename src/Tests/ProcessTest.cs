@@ -289,6 +289,125 @@ namespace SimSharp.Tests {
     }
 
     [Fact]
+    public void TestRepeatedInterruptsDoNotCauseStaleWakeup() {
+      // Two interrupts at the same time: the event that is yielded in response to
+      // the first interrupt must not resume the process after the second one.
+      var env = new Simulation(defaultStep: TimeSpan.FromSeconds(1));
+      var log = new List<string>();
+      var victim = env.Process(InterruptLogger(env, 10, 4, log));
+      env.Process(RepeatedInterruptor(env, victim));
+      env.Run();
+      Assert.Equal(new[] { "interrupt@1", "interrupt@1", "timeout@11", "timeout@21" }, log);
+    }
+
+    private IEnumerable<Event> InterruptLogger(Simulation env, double delay, int repetitions, List<string> log) {
+      for (var i = 0; i < repetitions; i++) {
+        yield return env.TimeoutD(delay);
+        log.Add((env.ActiveProcess.HandleFault() ? "interrupt@" : "timeout@") + env.NowD);
+      }
+    }
+
+    private IEnumerable<Event> RepeatedInterruptor(Simulation env, Process victim) {
+      yield return env.TimeoutD(1);
+      victim.Interrupt("first");
+      victim.Interrupt("second");
+    }
+
+    [Fact]
+    public void TestPendingInterruptIsIgnoredWhenProcessHasEnded() {
+      // The first interrupt lets the process end normally, the second one is
+      // still pending and must not turn the result into a failure.
+      var env = new Simulation(defaultStep: TimeSpan.FromSeconds(1));
+      var log = new List<string>();
+      var victim = env.Process(InterruptLogger(env, 10, 1, log));
+      env.Process(RepeatedInterruptor(env, victim));
+      bool? waiterFaulted = null;
+      env.Process(WaitForEndedProcess(env, victim, faulted => waiterFaulted = faulted));
+      env.Run();
+      Assert.Equal(new[] { "interrupt@1" }, log);
+      Assert.True(victim.IsOk);
+      Assert.False(waiterFaulted);
+    }
+
+    private IEnumerable<Event> WaitForEndedProcess(Simulation env, Process process, Action<bool> handle) {
+      yield return process;
+      handle(env.ActiveProcess.HandleFault());
+    }
+
+    [Fact]
+    public void TestInterruptProcessWaitingOnSameEvent() {
+      // Both processes wait for the same event. The one that is resumed first
+      // interrupts the other, which is resumed by the event and then interrupted.
+      var env = new Simulation(defaultStep: TimeSpan.FromSeconds(1));
+      var log = new List<string>();
+      var shared = env.TimeoutD(1);
+      Process victim = null;
+      env.Process(SameEventInterruptor(shared, () => victim.Interrupt()));
+      victim = env.Process(SameEventVictim(env, shared, log));
+      env.Run();
+      Assert.Equal(new[] { "event@1", "interrupt@1", "timeout@11" }, log);
+    }
+
+    private IEnumerable<Event> SameEventInterruptor(Event shared, Action interrupt) {
+      yield return shared;
+      interrupt();
+    }
+
+    private IEnumerable<Event> SameEventVictim(Simulation env, Event shared, List<string> log) {
+      yield return shared;
+      log.Add((env.ActiveProcess.HandleFault() ? "interrupt@" : "event@") + env.NowD);
+      foreach (var evt in InterruptLogger(env, 10, 2, log)) yield return evt;
+    }
+
+    [Fact]
+    public void TestInterruptTakesPrecedenceOverSimultaneousTarget() {
+      // The victim's timeout is due at the time of the interrupt, but is processed
+      // between the call to Interrupt and the interrupt event. The victim must only
+      // observe the interrupt.
+      var env = new Simulation(defaultStep: TimeSpan.FromSeconds(1));
+      var log = new List<string>();
+      Process victim = null;
+      env.Process(DelayedInterruptor(env, () => victim.Interrupt()));
+      victim = env.Process(InterruptLogger(env, 1, 2, log));
+      env.Run();
+      Assert.Equal(new[] { "interrupt@1", "timeout@2" }, log);
+    }
+
+    private IEnumerable<Event> DelayedInterruptor(Simulation env, Action interrupt) {
+      yield return env.TimeoutD(1);
+      interrupt();
+    }
+
+    [Fact]
+    public void TestSimultaneousPreemptionFromTwoResources() {
+      // Losing two resources at the same time causes two interrupts.
+      var env = new Simulation(defaultStep: TimeSpan.FromSeconds(1));
+      var log = new List<string>();
+      var resA = new PreemptiveResource(env);
+      var resB = new PreemptiveResource(env);
+      env.Process(TwoResourcesVictim(env, resA, resB, log));
+      env.Process(TwoResourcesPreemptor(env, resA, resB));
+      env.Run();
+      Assert.Equal(new[] { "interrupt@1", "interrupt@1", "timeout@11", "timeout@21" }, log);
+    }
+
+    private IEnumerable<Event> TwoResourcesVictim(Simulation env, PreemptiveResource resA, PreemptiveResource resB, List<string> log) {
+      using (var reqA = resA.Request(priority: 5))
+      using (var reqB = resB.Request(priority: 5)) {
+        yield return reqA & reqB;
+        foreach (var evt in InterruptLogger(env, 10, 4, log)) yield return evt;
+      }
+    }
+
+    private IEnumerable<Event> TwoResourcesPreemptor(Simulation env, PreemptiveResource resA, PreemptiveResource resB) {
+      yield return env.TimeoutD(1);
+      using (var reqA = resA.Request(priority: 0, preempt: true))
+      using (var reqB = resB.Request(priority: 0, preempt: true)) {
+        yield return reqA & reqB;
+      }
+    }
+
+    [Fact]
     public void TestYieldFailedProcess() {
       var env = new Simulation(defaultStep: TimeSpan.FromMinutes(1));
       var proc = env.Process(Proc(env));

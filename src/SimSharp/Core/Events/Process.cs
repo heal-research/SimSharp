@@ -61,10 +61,26 @@ namespace SimSharp {
       if (Environment.ActiveProcess == this) throw new InvalidOperationException("A process is not allowed to interrupt itself.");
 
       var interruptEvent = new Event(Environment);
-      interruptEvent.AddCallback(Resume);
+      interruptEvent.AddCallback(DeliverInterrupt);
       interruptEvent.Fail(cause, priority);
 
-      if (Target != null)
+      // Detach right away, so that the process is not resumed by its target if
+      // that is processed at the same time, but before the interrupt.
+      DetachFromTarget();
+    }
+
+    private void DeliverInterrupt(Event interruptEvent) {
+      // The process may have ended since the interrupt was requested.
+      if (IsTriggered) return;
+      // The process may have yielded another event since the interrupt was requested,
+      // e.g. in response to an earlier interrupt at the same time.
+      DetachFromTarget();
+      Resume(interruptEvent);
+    }
+
+    private void DetachFromTarget() {
+      // Callbacks cannot be removed anymore once the target is being processed.
+      if (Target != null && !Target.IsProcessed)
         Target.RemoveCallback(Resume);
     }
 
